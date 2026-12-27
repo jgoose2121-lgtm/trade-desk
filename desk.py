@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-desk.py — Jamie's Multi-Timeframe Trade Desk engine  (v1.0, Dec 2026)
+desk.py — Jamie's Multi-Timeframe Trade Desk engine  (v1.1, Dec 2026)
 
 Pulls live candles straight from the venues (no screenshots), builds all eight
 timeframes (3M, M, W, D, 12H, 6H, 4H, 15m), reads structure/levels/candle state
@@ -193,15 +193,36 @@ def dvol():
         return {"error": str(e)[:80]}
 
 # ── Twelve Data (stocks) ───────────────────────────────────────────────────────
-TD_CALLS = []
+TD_LOG = os.path.join(CACHE_DIR, "td_calls.json")   # shared across processes (scan, then full)
+
+def _td_throttle():
+    """free tier: 8 credits per minute — wait until a slot is free, then record this call"""
+    while True:
+        try:
+            calls = json.load(open(TD_LOG)) if os.path.exists(TD_LOG) else []
+        except Exception:
+            calls = []
+        now = time.time()
+        calls = [t for t in calls if now - t < 61]
+        if len(calls) < 8:
+            calls.append(now)
+            with open(TD_LOG, "w") as f:
+                json.dump(calls, f)
+            return
+        time.sleep(61 - (now - calls[0]) + 0.5)
+
 def td_key():
     k = os.environ.get("TWELVEDATA_KEY")
     if k:
         return k.strip()
-    for p in (os.path.join(HERE, "twelvedata.txt"), os.path.join(os.getcwd(), "twelvedata.txt"),
-              "/mnt/user-data/uploads/twelvedata.txt"):
+    import glob
+    cands = [os.path.join(HERE, "twelvedata.txt"), os.path.join(os.getcwd(), "twelvedata.txt")]
+    cands += sorted(glob.glob("/mnt/user-data/uploads/*twelvedata.txt")) + sorted(glob.glob("/mnt/user-data/uploads/**/*twelvedata.txt", recursive=True))
+    for p in cands:
         if os.path.exists(p):
-            return open(p).read().strip().split()[0]
+            txt = open(p).read().strip()
+            if txt:
+                return txt.split()[0]
     return None
 
 def td_series(sym, interval, outputsize):
@@ -209,15 +230,18 @@ def td_series(sym, interval, outputsize):
     if not key:
         raise RuntimeError("no Twelve Data key (twelvedata.txt or $TWELVEDATA_KEY)")
     def fetch():
-        # free tier: 8 credits / minute
-        while len([t for t in TD_CALLS if time.time() - t < 61]) >= 8:
-            time.sleep(2)
-        TD_CALLS.append(time.time())
         q = urllib.parse.urlencode(dict(symbol=sym, interval=interval, outputsize=outputsize,
                                         timezone="UTC", apikey=key))
-        d = _get(f"https://api.twelvedata.com/time_series?{q}")
-        if d.get("status") == "error":
-            raise RuntimeError(f"Twelve Data: {d.get('message')}")
+        for attempt in range(3):
+            _td_throttle()
+            d = _get(f"https://api.twelvedata.com/time_series?{q}")
+            if d.get("status") != "error":
+                break
+            msg = str(d.get("message", ""))
+            if attempt < 2 and ("minute" in msg.lower() or "credits" in msg.lower() or d.get("code") == 429):
+                time.sleep(62)          # minute limit hit by another process — wait it out once
+                continue
+            raise RuntimeError(f"Twelve Data: {msg}")
         rows = []
         for v in d["values"]:
             ts = v["datetime"]
@@ -268,13 +292,30 @@ def extend_history(name, fr):
     u = UNIVERSE[name]
     try:
         if u["bucket"] == "METALS" and td_key():
-            sym = "XAU/USD" if name == "XAU" else "XAG/USD"
-            d_old = td_series(sym, "1day", 1500); w_old = td_series(sym, "1week", 800); m_old = td_series(sym, "1month", 300)
-            fr["W"] = _prepend(w_old, fr["W"], 6 * 86400)
-            fr["M"] = _prepend(m_old, fr["M"], 27 * 86400)
-            fr["3M"] = _prepend(resample(d_old, "QS-JAN"), fr["3M"], 85 * 86400)
-            fr["_notes"].append(f"W/M/3M history before perp listing from Twelve Data {sym}")
-            return
+            # gold: XAU/USD spot history is on the free plan. silver: XAG/USD is not, so SLV (the silver ETF)
+            # is rescaled onto the perp's price level over the overlap — structure is right, levels are ±1%.
+            sym = "XAU/USD" if name == "XAU" else "SLV"
+            try:
+                d_old = td_series(sym, "1day", 1500); w_old = td_series(sym, "1week", 800); m_old = td_series(sym, "1month", 300)
+                scale = 1.0
+                if sym == "SLV":
+                    perp_d = fr["D"]
+                    both = perp_d.join(d_old, lsuffix="_p", rsuffix="_s", how="inner")
+                    both = both.dropna()
+                    if len(both) >= 20:
+                        scale = float(both["close_p"].mean() / both["close_s"].mean())
+                    cols = ["open", "high", "low", "close"]
+                    d_old = d_old.copy(); w_old = w_old.copy(); m_old = m_old.copy()
+                    for df_ in (d_old, w_old, m_old):
+                        df_[cols] = df_[cols] * scale
+                fr["W"] = _prepend(w_old, fr["W"], 6 * 86400)
+                fr["M"] = _prepend(m_old, fr["M"], 27 * 86400)
+                fr["3M"] = _prepend(resample(d_old, "QS-JAN"), fr["3M"], 85 * 86400)
+                fr["_notes"].append(f"W/M/3M history before the perp listing from Twelve Data {sym}"
+                                    + (f" rescaled x{scale:.3f} onto the perp (levels in that period are approximate, ±1%)" if sym == "SLV" else " (spot)"))
+                return
+            except Exception as e:
+                fr["_notes"].append(f"Twelve Data history for {sym} unavailable ({str(e)[:40]}); trying Kraken spot")
         pair = SPOT_PAIR.get(name)
         if not pair:
             return
@@ -1027,7 +1068,8 @@ def analyse(name, frames, args):
         verdict, vwhy = "WAIT", f"{live[0]['side']} grade {live[0]['grade']} on {live[0]['tf']}: {live[0]['status']}"
     elif pend:
         p = pend[0]
-        verdict, vwhy = "WAIT", f"{p['side']} sweep of {p['level_label']} on {p['tf']} reclaimed; {p['note']}"
+        verdict, vwhy = "WAIT", (f"{p['side']} sweep of {p['level_label']} on {p['tf']} reclaimed; {p['note']}"
+                                 f" ({p['tf']} closes {next_close_syd(p['tf'], frames, now, u['src'])})")
     else:
         reason = []
         dq = [c for c in cands if c["grade"] == "X" and c["status"].startswith(("ACTIVE", "WAIT", "S4"))]
@@ -1039,15 +1081,21 @@ def analyse(name, frames, args):
         else: reason.append("at a level but no sweep/reclaim or break/retest has printed (S3/B2)")
         if regime != bias and bias != "RANGE": reason.append(f"regime {regime} vs bias {bias} conflict")
         verdict, vwhy = "NO TRADE", "; ".join(reason)
-    # weekend / session flags
+    # weekend / session flags — and the hard rules that go with them
     syd_now = now.astimezone(SYD)
     wknd = syd_now.weekday() >= 5 or (syd_now.weekday() == 0 and syd_now.hour < 8)
     flags = []
-    if u["bucket"] == "METALS" and wknd: flags.append("weekend: no new XAU/XAG positions (index freezes)")
+    if u["bucket"] == "METALS" and wknd:
+        flags.append("weekend: no new XAU/XAG positions (index freezes)")
+        if verdict in ("LONG", "SHORT"):
+            verdict, vwhy = "WAIT", f"weekend rule — {vwhy}; re-check after Monday 8am Sydney"
     if u["src"] == "td":
         ny = now.astimezone(ZoneInfo("America/New_York"))
         rth = ny.weekday() < 5 and (ny.hour, ny.minute) >= (9, 30) and ny.hour < 16
         flags.append("US cash session OPEN" if rth else "US cash session CLOSED — 15m read is stale; plan only")
+        if not rth and verdict in ("LONG", "SHORT"):
+            verdict, vwhy = "WAIT", (f"market closed — plan only: {vwhy}; next session opens "
+                                     f"{next_session_open(now).astimezone(SYD).strftime('%a %d %b %I:%M%p').replace(' 0', ' ')} Sydney")
     if u.get("high_beta") and reads["D"].get("verdict") == "BEAR":
         flags.append("high-beta alt with bearish daily — no longs")
     if btc_bias:
