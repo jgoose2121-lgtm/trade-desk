@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-desk.py — Jamie's Multi-Timeframe Trade Desk engine  (v1.1, Dec 2026)
+desk.py — Jamie's Multi-Timeframe Trade Desk engine  (v1.3, Dec 2026)
 
 Pulls live candles straight from the venues (no screenshots), builds all eight
 timeframes (3M, M, W, D, 12H, 6H, 4H, 15m), reads structure/levels/candle state
@@ -90,7 +90,51 @@ BUCKET_WORDS = {"CRYPTO": "crypto", "US EQUITY": "equity", "METALS": "metals"}
 
 TFS = ["3M", "M", "W", "D", "12H", "6H", "4H", "15m"]
 TF_SECONDS = {"15m": 900, "4H": 14400, "6H": 21600, "12H": 43200, "D": 86400, "W": 604800}
-REGIME_TFS, BIAS_TFS, SETUP_TFS, TRIGGER_TF = ["3M", "M", "W"], ["D", "12H", "6H"], ["12H", "6H", "4H"], "15m"
+REGIME_TFS, BIAS_TFS, SETUP_TFS, TRIGGER_TF = ["3M", "M", "W"], ["D", "12H", "6H"], ["W", "D", "12H", "6H", "4H"], "15m"
+
+# ── Accounts: one prop account per setup timeframe (numbers are passed in with --acct, never stored here) ──
+# --acct NAME:TF:EQUITY:DAILY_FLOOR:DD_FLOOR[:TARGET]   e.g. --acct Goose:W:104330:101200:94000:110000
+# Risk ladder by grade, % of that account's equity:   --ladder A+=2.5,A=1.5,B=1,C=0   (0 = not traded)
+DEFAULT_LADDER = {"A+": 2.5, "A": 1.5, "B": 1.0, "C": 0.0}
+MIN_RISK_PCT = 1.0          # Jamie's floor: a trade below this is not worth taking
+DAILY_BUFFER_PCT = 0.25     # fees/slippage buffer under the daily-loss room
+DD_FRACTION = 0.5           # one trade may use at most half the remaining max-drawdown room
+
+def parse_accounts(items):
+    out = {}
+    for it in items or []:
+        parts = it.split(":")
+        if len(parts) < 5:
+            raise SystemExit(f"--acct needs NAME:TF:EQUITY:DAILY_FLOOR:DD_FLOOR[:TARGET], got {it}")
+        name, tf = parts[0], parts[1].upper().replace("1D", "D").replace("1W", "W")
+        f = lambda x: None if x in ("-", "", "none", "None") else float(x.replace(",", ""))
+        out[name] = dict(tf=tf, equity=f(parts[2]), daily_floor=f(parts[3]), dd_floor=f(parts[4]),
+                         target=f(parts[5]) if len(parts) > 5 else None)
+    return out
+
+def parse_ladder(txt):
+    lad = dict(DEFAULT_LADDER)
+    if txt:
+        for kv in txt.split(","):
+            k, v = kv.split("="); lad[k.strip().upper()] = float(v)
+    return lad
+
+def account_room(a, ladder_max=None):
+    """room to each floor as % of equity, and the max risk % one trade may take right now"""
+    eq = a["equity"]
+    daily = 100 * (eq - a["daily_floor"]) / eq if a.get("daily_floor") else None
+    dd = 100 * (eq - a["dd_floor"]) / eq if a.get("dd_floor") else None
+    caps = []
+    if daily is not None: caps.append(("daily-loss room minus %.2f%% buffer" % DAILY_BUFFER_PCT, daily - DAILY_BUFFER_PCT))
+    if dd is not None: caps.append(("%d%% of max-drawdown room" % round(DD_FRACTION * 100), DD_FRACTION * dd))
+    if caps:
+        why, cap = min(caps, key=lambda x: x[1])
+    else:
+        why, cap = "no floors given — ladder max only", (ladder_max or max(DEFAULT_LADDER.values()))
+    to_target = 100 * (a["target"] - eq) / eq if a.get("target") else None
+    return dict(daily_room_pct=None if daily is None else round(daily, 2), dd_room_pct=None if dd is None else round(dd, 2),
+                max_risk_pct=round(max(cap, 0), 2), cap_reason=why, to_target_pct=None if to_target is None else round(to_target, 2),
+                open=cap >= MIN_RISK_PCT)
 
 # ───────────────────────────────────────────────────────────────────────────────
 # HTTP + CACHE
@@ -740,8 +784,8 @@ def nearest_levels(pool, price, a, n=4):
 # ───────────────────────────────────────────────────────────────────────────────
 # SETUP DETECTION
 # ───────────────────────────────────────────────────────────────────────────────
-LOOKBACK = {"12H": 30, "6H": 40, "4H": 60, "D": 20}      # max completed candles scanned back
-FRESH = {"12H": 8, "6H": 10, "4H": 14, "D": 6}            # beyond this a finished setup is "history"
+LOOKBACK = {"W": 16, "12H": 30, "6H": 40, "4H": 60, "D": 20}   # max completed candles scanned back
+FRESH = {"W": 4, "12H": 8, "6H": 10, "4H": 14, "D": 6}          # beyond this a finished setup is "history"
 
 def _start_idx(comp, lv, n, tf):
     """first candle index allowed to interact with this level"""
@@ -796,24 +840,25 @@ def detect_sweeps(tf, df, pool, price, dp, forming=True):
                 # displacement (S4): strong body in direction that breaks MINOR structure —
                 # the high (low) of the candle before the sweep through the reclaim candle
                 disp = None
-                minor = float(h[max(0, i - 1):rec + 1].max()) if side == "low" else float(l[max(0, i - 1):rec + 1].min())
-                for m in range(rec + 1, min(rec + 5, n)):
+                def ref_before(m):   # minor structure = extreme of the candles from just before the sweep up to m-1
+                    lo_i = max(0, i - 1); hi_i = max(lo_i, m - 1)
+                    return float(h[lo_i:hi_i + 1].max()) if side == "low" else float(l[lo_i:hi_i + 1].min())
+                for m in range(rec, min(rec + 5, n)):
                     body = c[m] - o[m] if side == "low" else o[m] - c[m]
-                    if body >= 0.9 * a and ((side == "low" and c[m] > minor) or (side == "high" and c[m] < minor)):
+                    ref = ref_before(m)
+                    thresh = 1.3 * a if (m == rec and rec == i) else 0.9 * a   # a single sweep+reclaim candle must be big
+                    if body >= thresh and ((side == "low" and c[m] > ref) or (side == "high" and c[m] < ref)):
                         disp = m; break
-                # single-candle case: a huge reclaim candle can itself be the displacement
-                if disp is None and rec == i:
-                    body = c[i] - o[i] if side == "low" else o[i] - c[i]
-                    prev_ref = float(h[i - 1]) if side == "low" else float(l[i - 1])
-                    if body >= 1.3 * a and ((side == "low" and c[i] > prev_ref) or (side == "high" and c[i] < prev_ref)):
-                        disp = i
+                minor = ref_before(n)   # the level a future candle must close through
                 cand = dict(model="A", side="LONG" if side == "low" else "SHORT", tf=tf, level=L, level_label=lv["label"],
                             level_w=lv["w"], sweep_idx=int(i), reclaim_idx=int(rec), sweep_wick=wick, atr=a,
                             sweep_time=comp.index[i].isoformat(), age_candles=int(n - 1 - rec))
                 buf = max(0.1 * a, 10 ** (-dp) * 3)
                 if disp is None:
-                    cand.update(status="S4 PENDING", stop=wick - buf if side == "low" else wick + buf,
-                                trigger=minor, note=f"need a strong-bodied {tf} close {'above' if side=='low' else 'below'} {fmt(minor, dp)}")
+                    beyond = (price > minor) if side == "low" else (price < minor)
+                    cand.update(status="S4 PENDING", stop=wick - buf if side == "low" else wick + buf, trigger=minor,
+                                note=f"need a strong-bodied {tf} close {'above' if side=='low' else 'below'} {fmt(minor, dp)}"
+                                     + (" — the forming candle is already beyond it; it confirms on the close" if beyond else ""))
                     if n - 1 - rec > 4:
                         cand["status"] = "EXPIRED (no displacement within 4 candles)"
                 else:
@@ -993,7 +1038,9 @@ def next_close_syd(tf, frames, now, src="kf"):
         return "market closed; next session opens " + next_session_open(now).astimezone(SYD).strftime("%a %d %b %I:%M%p").replace(" 0", " ")
     return nxt.astimezone(SYD).strftime("%a %d %b %I:%M%p").replace(" 0", " ")
 
-def analyse(name, frames, args):
+def analyse(name, frames, args, accounts=None, ladder=None):
+    accounts = accounts if accounts is not None else parse_accounts(getattr(args, "acct", None))
+    ladder = ladder if ladder is not None else parse_ladder(getattr(args, "ladder", None))
     u = UNIVERSE[name]; dp = u["dp"]
     now = dt.datetime.now(UTC)
     reads = {tf: read_tf(tf, frames.get(tf), now, dp, u["src"]) for tf in TFS}
@@ -1015,7 +1062,7 @@ def analyse(name, frames, args):
     trig = reads["15m"]
     # candidates
     cands = []
-    for tf in SETUP_TFS + ["D"]:
+    for tf in SETUP_TFS:
         if frames.get(tf) is None: continue
         fm = reads[tf].get("candle", {}).get("forming", True)
         cands += detect_sweeps(tf, frames[tf], pool, price, dp, fm)
@@ -1037,7 +1084,20 @@ def analyse(name, frames, args):
                   (str(trig.get("structure", {}).get("last_event", "")).startswith(("CHoCH up", "BOS up")) if cd["side"] == "LONG"
                    else str(trig.get("structure", {}).get("last_event", "")).startswith(("CHoCH down", "BOS down")))
         counter_ok = any(k in cd["level_label"] for k in ("PW", "PM", "PQ", "W swing", "M swing", "3M swing", "W equal", "W 50", "W 200"))
-        g, why = grade(cd, regime, bias, trig_ok, counter_ok)
+        # hierarchy depends on the setup timeframe: a weekly setup answers to 3M/M and the daily, not to 6H noise
+        if cd["tf"] == "W":
+            r2 = [reads[t].get("verdict") for t in ("3M", "M")]
+            c_regime = r2[0] if r2[0] == r2[1] and r2[0] in ("BULL", "BEAR") else "RANGE"
+            c_bias = reads["D"].get("verdict") if reads["D"].get("verdict") in ("BULL", "BEAR") else "RANGE"
+            trig_ok = reads["4H"].get("verdict") == ("BULL" if cd["side"] == "LONG" else "BEAR")
+        elif cd["tf"] == "D":
+            c_regime = regime
+            b2 = [reads[t].get("verdict") for t in ("12H", "6H")]
+            c_bias = b2[0] if b2[0] == b2[1] and b2[0] in ("BULL", "BEAR") else "RANGE"
+        else:
+            c_regime, c_bias = regime, bias
+        cd.update(c_regime=c_regime, c_bias=c_bias)
+        g, why = grade(cd, c_regime, c_bias, trig_ok, counter_ok)
         # structural stop too wide → position too small to matter → not a trade (Part 2 rule)
         if cd.get("R") and cd.get("atr") and cd["R"] > 4.0 * cd["atr"] and g in ("A", "B", "C"):
             g, why = "X", why + f" — stop is {cd['R'] / cd['atr']:.1f}x the {cd['tf']} ATR: too wide to size, wait for a tighter structure"
@@ -1045,23 +1105,59 @@ def analyse(name, frames, args):
             g, why = "X", why + " — BTC shorts need A-grade (no systematic short edge)"
         if btc_bias == "BEAR" and cd["side"] == "LONG" and g in ("A", "B", "C"):
             g, why = "X", why + " — BLOCKED: no alt longs while BTC bias is BEAR"
-        cd.update(grade=g, grade_why=why, trigger_ok=bool(trig_ok))
+        # A+ = A-grade, trigger confirmed, and the setup-TF indicators agree (2 of 3: WaveTrend, TMO, heatmap)
+        aplus = False
+        if g == "A" and trig_ok:
+            ind = reads[cd["tf"]].get("indicators", {})
+            want = "bull" if cd["side"] == "LONG" else "bear"
+            score = sum([
+                want in str(ind.get("wt", {}).get("cross", "")).lower(),
+                want in str(ind.get("tmo", {}).get("state", "")).lower(),
+                str(ind.get("heatmap_proxy", {}).get("trend", "")).lower() == want,
+            ])
+            aplus = score >= 2
+            cd["ind_score"] = f"{score}/3"
+        cd.update(grade=g, grade_why=why, trigger_ok=bool(trig_ok), aplus=bool(aplus),
+                  grade_label=("A+" if aplus else g))
         if cd.get("entry") is not None and cd.get("R"):
             tp2, tp2_label = opposing_liquidity(cd, pool, dp)
             cd.update(tp2=tp2, tp2_label=tp2_label, tp2_R=round(abs(tp2 - cd["entry"]) / cd["R"], 1))
-            risk_pct = args.risk * (0.5 if (g == "C" or u.get("high_beta")) else 1.0)
-            risk_usd = args.account * risk_pct / 100
+            # which account trades this timeframe?
+            acct_name = next((n for n, a in accounts.items() if a["tf"] == cd["tf"]), None)
+            if acct_name:
+                a = accounts[acct_name]; room = account_room(a, max(ladder.values())); equity = a["equity"]
+                requested = ladder.get(cd["grade_label"], ladder.get(g, 0.0))
+                if u.get("high_beta"): requested = min(requested, ladder.get("B", 1.0))
+                allowed = min(requested, room["max_risk_pct"])
+                capped_by = room["cap_reason"] if allowed < requested else None
+                if requested <= 0:
+                    size_note = f"grade {cd['grade_label']} is not traded on the ladder"
+                elif allowed < MIN_RISK_PCT:
+                    size_note = f"ACCOUNT CLOSED for new trades — max risk now {room['max_risk_pct']}% < {MIN_RISK_PCT}% minimum ({room['cap_reason']})"
+                    allowed = 0.0
+                else:
+                    size_note = f"risk {allowed}%" + (f" (requested {requested}%, capped by {capped_by})" if capped_by else "")
+                cd.update(account=acct_name, account_equity=equity, risk_requested_pct=requested, risk_pct=allowed, size_note=size_note)
+            else:
+                equity, allowed = args.account, args.risk
+                cd.update(account=f"(no account mapped to {cd['tf']}; using --account)", account_equity=equity, risk_pct=allowed,
+                          size_note=f"risk {allowed}%")
+            risk_usd = equity * (cd["risk_pct"] or 0) / 100
             units = risk_usd / cd["R"]
-            cd.update(risk_pct=risk_pct, risk_usd=round(risk_usd, 2), units=units,
-                      notional=round(units * cd["entry"], 2), leverage=round(units * cd["entry"] / args.account, 2))
+            cd.update(risk_usd=round(risk_usd, 2), units=units, notional=round(units * cd["entry"], 2),
+                      leverage=round(units * cd["entry"] / equity, 2) if equity else None)
     live = [c for c in cands if c["grade"] in ("A", "B", "C") and not c["status"].startswith(("INVALID", "PLAYED", "EXPIRED", "STALE", "FAILED", "FILLED", "HISTORY", "RETEST"))]
     pend = [c for c in cands if c["grade"] == "P" and c["status"].startswith("S4")]
     live.sort(key=lambda c: (GRADE_RANK[c["grade"]], STATUS_RANK(c["status"]), -c["level_w"], TFS.index(c["tf"])))
-    pend.sort(key=lambda c: (-c["level_w"], TFS.index(c["tf"])))
+    pend.sort(key=lambda c: (abs(c["trigger"] - price) / max(c["atr"], 1e-12), -c["level_w"]))
     # verdict
-    desk_closed = (args.pnl_today <= -args.daily_limit * args.account / 100) or (args.losses_today >= args.max_losses)
+    desk_closed = (args.losses_today >= args.max_losses)
+    # a live candidate whose account has no room is not live
+    for c in list(live):
+        if c.get("size_note", "").startswith("ACCOUNT CLOSED") or (c.get("risk_pct") == 0 and c.get("account")):
+            c["status"] = "BLOCKED — " + c["size_note"]; live.remove(c)
     if desk_closed:
-        verdict, vwhy = "DESK CLOSED", f"daily limit: P&L {args.pnl_today:+.0f} / losses {args.losses_today}"
+        verdict, vwhy = "DESK CLOSED", f"{args.losses_today} losses today (max {args.max_losses})"
     elif live and live[0]["status"].startswith("ACTIVE"):
         verdict, vwhy = live[0]["side"], f"model {live[0]['model']}, grade {live[0]['grade']}, on {live[0]['tf']} at {live[0]['level_label']}"
     elif live:
@@ -1131,7 +1227,27 @@ def analyse(name, frames, args):
     for x in below[:2]: alerts.append(f"{fmt(x['price'], dp)} — {x['label']} (below)")
     htf_map = sorted([x for x in pool if x["w"] >= 4 and abs(x["price"] - price) / price <= 0.25 and "forming" not in x["label"]],
                      key=lambda x: -x["price"])
+    acct_view = {n: dict(tf=a["tf"], equity=a["equity"], **account_room(a, max(ladder.values()))) for n, a in accounts.items()}
+    by_tf = {}
+    for tf in SETUP_TFS:
+        acct = next((n for n, a in accounts.items() if a["tf"] == tf), None)
+        lv = [c for c in live if c["tf"] == tf]; pd_ = [c for c in pend if c["tf"] == tf]
+        if lv:
+            c = lv[0]
+            line = (f"{c['side']} {c['model']}-{c.get('grade_label', c['grade'])} @ {short_label(c['level_label'])} {fmt(c['level'], dp)} — {c['status']}"
+                    + (f" — {c.get('size_note')}" if c.get("size_note") else ""))
+            state = "LIVE" if c["status"].startswith("ACTIVE") else "WAIT"
+        elif pd_:
+            c = pd_[0]
+            line = f"{c['side']} sweep of {short_label(c['level_label'])} {fmt(c['level'], dp)} reclaimed; {c['note']}"
+            state = "PENDING"
+        else:
+            blocked = [c for c in cands if c["tf"] == tf and c["grade"] == "X" and c["status"].startswith(("ACTIVE", "WAIT", "S4", "BLOCKED"))]
+            line = (f"setup exists but disqualified: {blocked[0]['grade_why']}" if blocked else "no setup")
+            state = "NO TRADE"
+        by_tf[tf] = dict(account=acct, state=state, line=line)
     return dict(name=name, tv=u["tv"], bucket=u["bucket"], price=price, dp=dp, now_utc=now.isoformat(), htf_map=htf_map, data_notes=notes,
+                accounts=acct_view, ladder=ladder, by_tf=by_tf,
                 now_syd=syd_now.strftime("%a %d %b %Y %I:%M%p"), reads=reads, regime=regime, bias=bias, setup_tf_verdict=setup_v,
                 alignment=" | ".join(f"{tf} {reads[tf].get('verdict')}" for tf in TFS),
                 levels_above=above, levels_below=below, candidates=cands, live=live, pending=pend,
@@ -1180,13 +1296,20 @@ def report(A, args):
     for x in A["htf_map"]:
         d = 100 * (x["price"] - p) / p
         w(f"  {fmt(x['price'], dp):>14}  {d:+6.1f}%  {x['label']}")
+    if A.get("by_tf"):
+        w("")
+        w("── BY TIMEFRAME / ACCOUNT")
+        for tf, b in A["by_tf"].items():
+            w(f"  {tf:>3} ({b['account'] or 'no account'}): {b['state']:<8} {b['line']}")
     w("")
     w(f"── VERDICT: {A['verdict']}  —  {short_label(A['verdict_why'], 3)}")
     for f in A["flags"]: w(f"   flag: {f}")
     def plan(c):
-        age_h = c.get("age_candles", 0) * {"15m": 0.25, "4H": 4, "6H": 6, "12H": 12, "D": 24}.get(c["tf"], 24)
+        age_h = c.get("age_candles", 0) * {"15m": 0.25, "4H": 4, "6H": 6, "12H": 12, "D": 24, "W": 168}.get(c["tf"], 24)
         age = f"{age_h / 24:.1f} days" if age_h >= 48 else f"{age_h:.0f} h"
-        w(f"   Model {c['model']} {c['side']} on {c['tf']} | grade {c['grade']} ({c['grade_why']}) | status {c['status']} | setup age {age}")
+        w(f"   Model {c['model']} {c['side']} on {c['tf']} | grade {c.get('grade_label', c['grade'])} ({c['grade_why']}"
+          + (f"; indicators {c['ind_score']}" if c.get("ind_score") else "") + f") | status {c['status']} | setup age {age}")
+        if c.get("c_regime"): w(f"   hierarchy for a {c['tf']} setup: regime {c['c_regime']} | bias {c['c_bias']}")
         w(f"   level: {short_label(c['level_label'], 3)} {fmt(c['level'], dp)}" + (f" | sweep wick {fmt(c['sweep_wick'], dp)} ({c['sweep_time'][:16]}Z)" if c.get("sweep_wick") else ""))
         if c.get("zone"):
             w(f"   entry zone: {fmt(c['zone']['lo'], dp)}–{fmt(c['zone']['hi'], dp)} ({c['zone']['type']}) → limit {fmt(c['entry'], dp)}")
@@ -1197,7 +1320,9 @@ def report(A, args):
             w(f"   stop: {fmt(c['stop'], dp)}" + (f"  (R = {fmt(c['R'], dp)}, {100*c['R']/c['entry']:.2f}%)" if c.get("R") else ""))
         if c.get("tp1"):
             w(f"   TP1 {fmt(c['tp1'], dp)} (+2R, 50% off, stop → BE) | TP2 {fmt(c['tp2'], dp)} (+{c['tp2_R']}R, {c['tp2_label']})")
-            w(f"   size @ {c['risk_pct']}% of ${args.account:,.0f} = ${c['risk_usd']:,.2f} risk → {c['units']:,.4f} units, notional ${c['notional']:,.0f}, {c['leverage']}x")
+            w(f"   account: {c.get('account')} (${c.get('account_equity') or 0:,.0f}) — {c.get('size_note')}")
+            if c.get("risk_pct"):
+                w(f"   size: ${c['risk_usd']:,.2f} risk → {c['units']:,.4f} units, notional ${c['notional']:,.0f}, {c['leverage']}x")
         w(f"   15m trigger: {'confirmed' if c.get('trigger_ok') else 'not confirmed — wait for a 15m structure break in direction'}")
     def kill(c):
         w("── KILL SWITCHES (cancel before entry if any prints)")
@@ -1221,6 +1346,13 @@ def report(A, args):
         w("── DISQUALIFIED / HISTORY")
         for c in others[:6]:
             w(f"   {c['side']} {c['model']} {c['tf']} @ {short_label(c['level_label'])} {fmt(c['level'], dp)} — {c['status']} — grade {c['grade']}: {c['grade_why']}")
+    if A.get("accounts"):
+        w("")
+        w("── ACCOUNTS (one per setup timeframe; figures as given with --acct)")
+        for n, a in A["accounts"].items():
+            w(f"   {a['tf']:>3} → {n:<10} ${a['equity']:>12,.0f} | daily room {a['daily_room_pct']}% | DD room {a['dd_room_pct']}% | "
+              f"to target {a['to_target_pct']}% | max risk now {a['max_risk_pct']}% ({a['cap_reason']}) | {'OPEN' if a['open'] else 'CLOSED <1%'}")
+        w(f"   ladder: " + ", ".join(f"{k} {v}%" for k, v in A["ladder"].items()) + f" | minimum trade {MIN_RISK_PCT}%")
     w("")
     w("── CONTEXT")
     k = A["context"].get("kraken")
@@ -1247,11 +1379,272 @@ def scan_line(A):
     if best:
         rpct = f" R {100 * best['R'] / best['entry']:.2f}%" if best.get("R") else ""
         trg = " 15m✓" if best.get("trigger_ok") else ""
-        tail = (f"{best['side']} {best['model']}-{best['grade']} {best['tf']} @ {short_label(best['level_label'])} {fmt(best['level'], dp)}"
-                f"{rpct}{trg} [{best['status']}]")
+        acct = f" → {best['account']} {best['risk_pct']}%" if best.get("account") and best.get("risk_pct") else ""
+        tail = (f"{best['side']} {best['model']}-{best.get('grade_label', best['grade'])} {best['tf']} @ {short_label(best['level_label'])} {fmt(best['level'], dp)}"
+                f"{rpct}{trg}{acct} [{best['status']}]")
     else:
         tail = A["verdict_why"]
     return f"{A['name']:<5} {fmt(A['price'], dp):>14} | R {A['regime']:<5} B {A['bias']:<5} 4H {str(A['setup_tf_verdict']):<5} | {A['verdict']:<9} | {tail}"
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# JOURNAL — signal tracking, open-trade monitoring, win rate, post-mortems
+# Stored as journal.json in a PRIVATE GitHub repo that the session attaches with add_repo (push access) and
+# clones; pass the clone with --journal-dir. Plain git commit/push, no tokens. Without it: local file only.
+# ───────────────────────────────────────────────────────────────────────────────
+import base64
+
+JOURNAL_LOCAL = os.path.join(HERE, "desk_journal.json")
+EMPTY_JOURNAL = {"version": 1, "signals": [], "trades": [], "notes": []}
+
+class Journal:
+    """journal.json kept in a PRIVATE GitHub repo that the session has attached (add_repo with push access),
+    passed in as --journal-dir <path of the clone>. Plain git commit/push inside that clone; the session's own
+    GitHub credentials do the rest. No tokens anywhere. Without --journal-dir it falls back to a local file."""
+    def __init__(self, repo_dir=None):
+        self.dir, self.error = repo_dir, None
+        self.where = "github" if (repo_dir and os.path.isdir(os.path.join(repo_dir, ".git"))) else "local"
+        if repo_dir and self.where == "local":
+            self.error = f"{repo_dir} is not a git clone"
+        self.path = os.path.join(self.dir, "journal.json") if self.where == "github" else JOURNAL_LOCAL
+        try:
+            self.data = self._load()
+        except Exception as e:                             # never crash a run over the journal
+            self.error = str(e)[:120]; self.where = "local"; self.path = JOURNAL_LOCAL
+            self.data = json.load(open(JOURNAL_LOCAL)) if os.path.exists(JOURNAL_LOCAL) else dict(EMPTY_JOURNAL)
+
+    def _git(self, *args, check=True):
+        import subprocess
+        r = subprocess.run(["git", "-C", self.dir, *args], capture_output=True, text=True, timeout=90,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if check and r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip()[:160])
+        return r
+
+    def _load(self):
+        if self.where == "github":
+            self._git("pull", "-q", "--ff-only", check=False)
+            self._git("config", "user.name", "trade-desk"); self._git("config", "user.email", "desk@local")
+        if os.path.exists(self.path):
+            return json.load(open(self.path))
+        return dict(EMPTY_JOURNAL)
+
+    def save(self, msg="desk journal update"):
+        txt = json.dumps(to_jsonable(self.data), indent=1)
+        open(self.path, "w").write(txt)
+        if self.where != "github":
+            return
+        try:
+            self._git("add", "journal.json")
+            if self._git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                return                                     # nothing changed
+            self._git("commit", "-q", "-m", msg)
+            if self._git("push", "-q", check=False).returncode != 0:
+                self._git("pull", "-q", "--rebase"); self._git("push", "-q")
+        except Exception as e:
+            self.error = f"push failed: {str(e)[:100]}"
+
+def signal_id(c, name):
+    return f"{name}|{c['tf']}|{c['model']}|{c['side']}|{c.get('sweep_time') or c.get('break_time') or ''}|{round(c['level'], 10)}"
+
+def record_signals(J, A, now):
+    """every LONG/SHORT verdict (price in zone / retesting now) becomes a tracked signal — once"""
+    new = []
+    if A["verdict"] not in ("LONG", "SHORT") or not A["live"]:
+        return new
+    c = A["live"][0]
+    sid = signal_id(c, A["name"])
+    if any(s["id"] == sid for s in J.data["signals"]):
+        return new
+    r = A["reads"].get(c["tf"], {})
+    sig = dict(id=sid, created_utc=now.isoformat(), name=A["name"], tf=c["tf"], model=c["model"], side=c["side"],
+               grade=c["grade"], grade_label=c.get("grade_label", c["grade"]), account=c.get("account"), risk_pct=c.get("risk_pct"),
+               level=c["level"], level_label=short_label(c["level_label"], 2), entry=c["entry"], stop=c["stop"], tp1=c["tp1"],
+               tp2=c.get("tp2"), R=c["R"], status="open", filled=False, fill_utc=None, outcome="open", result_R=None,
+               mfe_R=0.0, mae_R=0.0, closed_utc=None,
+               features=dict(regime=c.get("c_regime", A["regime"]), bias=c.get("c_bias", A["bias"]), trigger_ok=c.get("trigger_ok"),
+                             ind_score=c.get("ind_score"), setup_age_candles=c.get("age_candles"), level_w=c.get("level_w"),
+                             flags=A.get("flags", []), session=A["now_syd"][-7:], weekday=now.astimezone(SYD).strftime("%a"),
+                             setup_tf_verdict=A.get("setup_tf_verdict"), heat=(r.get("indicators", {}).get("heatmap_proxy") or {}).get("trend"),
+                             funding_8h=(A.get("context", {}).get("kraken") or {}).get("funding_8h_pct")))
+    J.data["signals"].append(sig); new.append(sig)
+    return new
+
+def _walk(sig, df, tf_seconds):
+    """replay candles since the signal was issued: fill, MFE/MAE, stop / TP1 / TP2 / time stop"""
+    created = pd.Timestamp(sig["created_utc"])
+    cand = df[df.index > created]
+    if not len(cand):
+        return
+    long = sig["side"] == "LONG"
+    e, st, tp1, tp2, R = sig["entry"], sig["stop"], sig["tp1"], sig.get("tp2") or sig["tp1"], sig["R"]
+    be_armed = sig.get("tp1_hit", False)
+    max_unfilled = 8 * tf_seconds            # cancel a resting limit after 8 setup-TF candles
+    max_open = 12 * tf_seconds               # time stop: 12 setup-TF candles without TP1
+    for ts, row in cand.iterrows():
+        hi, lo, close = float(row.high), float(row.low), float(row.close)
+        if not sig["filled"]:
+            if (long and lo <= e) or (not long and hi >= e):
+                sig["filled"] = True; sig["fill_utc"] = ts.isoformat()
+            elif (long and hi >= tp1) or (not long and lo <= tp1):
+                sig.update(status="closed", outcome="MISSED (ran to TP1 without filling)", closed_utc=ts.isoformat()); return
+            elif (long and lo <= st) or (not long and hi >= st):
+                sig.update(status="closed", outcome="CANCELLED (invalidated before fill)", closed_utc=ts.isoformat()); return
+            elif (ts - created).total_seconds() > max_unfilled:
+                sig.update(status="closed", outcome="CANCELLED (unfilled time stop)", closed_utc=ts.isoformat()); return
+            else:
+                continue
+        # filled from here on
+        fav = (hi - e) / R if long else (e - lo) / R
+        adv = (e - lo) / R if long else (hi - e) / R
+        sig["mfe_R"] = round(max(sig["mfe_R"], fav), 2); sig["mae_R"] = round(max(sig["mae_R"], adv), 2)
+        stop_hit = (lo <= st) if long else (hi >= st)
+        be_hit = ((lo <= e) if long else (hi >= e)) if be_armed else False
+        tp1_hit = (hi >= tp1) if long else (lo <= tp1)
+        tp2_hit = (hi >= tp2) if long else (lo <= tp2)
+        if stop_hit and not be_armed:                       # conservative: stop before targets in the same candle
+            sig.update(status="closed", outcome="STOP", result_R=-1.0, closed_utc=ts.isoformat()); return
+        if be_armed and be_hit and not tp2_hit:
+            sig.update(status="closed", outcome="TP1 then breakeven", result_R=1.0, closed_utc=ts.isoformat()); return
+        if tp2_hit:
+            tp2_R = abs(tp2 - e) / R
+            sig.update(status="closed", outcome="TP2", result_R=round(0.5 * 2 + 0.5 * tp2_R, 2), closed_utc=ts.isoformat()); return
+        if tp1_hit and not be_armed:
+            be_armed = True; sig["tp1_hit"] = True; sig["tp1_utc"] = ts.isoformat()
+        if (ts - pd.Timestamp(sig["fill_utc"])).total_seconds() > max_open and not be_armed:
+            res = (close - e) / R if long else (e - close) / R
+            sig.update(status="closed", outcome="TIME STOP", result_R=round(res, 2), closed_utc=ts.isoformat()); return
+    # still open: unrealised
+    last = float(cand.close.iloc[-1])
+    sig["last_price"] = last
+    sig["unrealised_R"] = round(((last - e) / R if long else (e - last) / R), 2) if sig["filled"] else None
+    sig["be_armed"] = be_armed
+
+def update_signals(J, frames_by_name, now):
+    for sig in J.data["signals"]:
+        if sig["status"] != "open" or sig["name"] not in frames_by_name:
+            continue
+        fr = frames_by_name[sig["name"]]
+        created = pd.Timestamp(sig["created_utc"])
+        df = fr.get("15m") if (fr.get("15m") is not None and len(fr["15m"]) and fr["15m"].index[0] <= created) else fr.get("4H")
+        if df is None: continue
+        _walk(sig, df, TF_SECONDS.get(sig["tf"], 86400))
+
+def monitor_lines(J, dp_by_name):
+    out = []
+    for sig in J.data["signals"]:
+        if sig["status"] != "open": continue
+        dp = dp_by_name.get(sig["name"], 2)
+        if not sig["filled"]:
+            out.append(f"   {sig['name']} {sig['side']} {sig['tf']} ({sig['account']}): limit {fmt(sig['entry'], dp)} resting, stop {fmt(sig['stop'], dp)} — not filled")
+            continue
+        ur = sig.get("unrealised_R")
+        act = ("TP1 hit → stop is at breakeven; let TP2 work" if sig.get("tp1_hit") else
+               "beyond +1R → consider stop to breakeven" if (ur or 0) >= 1 else
+               "near the stop — nothing to do but let the stop decide" if (ur or 0) <= -0.7 else "hold; plan unchanged")
+        out.append(f"   {sig['name']} {sig['side']} {sig['tf']} ({sig['account']}, {sig['risk_pct']}%): filled {sig['fill_utc'][:16]}Z | "
+                   f"now {ur:+.2f}R | MFE +{sig['mfe_R']}R MAE -{sig['mae_R']}R | stop {fmt(sig['stop'], dp)} TP1 {fmt(sig['tp1'], dp)} TP2 {fmt(sig['tp2'], dp)} → {act}")
+    return out
+
+def stats(J):
+    closed = [s for s in J.data["signals"] if s["status"] == "closed" and s["result_R"] is not None]
+    def agg(rows):
+        if not rows: return None
+        wins = [r for r in rows if r["result_R"] > 0]
+        return dict(n=len(rows), win_pct=round(100 * len(wins) / len(rows)), avg_R=round(sum(r["result_R"] for r in rows) / len(rows), 2),
+                    total_R=round(sum(r["result_R"] for r in rows), 1))
+    by = lambda key: {k: agg([r for r in closed if (r.get(key) if key in r else r["features"].get(key)) == k])
+                      for k in sorted({(r.get(key) if key in r else r["features"].get(key)) for r in closed}, key=str)}
+    return dict(overall=agg(closed), by_grade=by("grade_label"), by_tf=by("tf"), by_model=by("model"), by_name=by("name"),
+                by_trigger=by("trigger_ok"), by_regime=by("regime"),
+                missed=sum(1 for s in J.data["signals"] if s["outcome"].startswith("MISSED")),
+                cancelled=sum(1 for s in J.data["signals"] if s["outcome"].startswith("CANCELLED")),
+                open=sum(1 for s in J.data["signals"] if s["status"] == "open"))
+
+def postmortem(sig):
+    """why did this one lose? name the rule-level facts that were present at signal time"""
+    f = sig["features"]; issues = []
+    if sig["grade_label"] in ("B", "C"): issues.append(f"grade {sig['grade_label']} (not A)")
+    if not f.get("trigger_ok"): issues.append("trigger not confirmed at signal time")
+    if f.get("regime") == "RANGE": issues.append("ranging regime")
+    if f.get("bias") not in ("BULL", "BEAR"): issues.append("neutral bias")
+    if f.get("ind_score") and f["ind_score"].startswith(("0", "1")): issues.append(f"indicators {f['ind_score']} against")
+    if any("crowded" in x for x in f.get("flags", [])): issues.append("funding crowded")
+    if any("BTC bias" in x and "BEAR" in x for x in f.get("flags", [])) and sig["side"] == "LONG": issues.append("BTC bias bearish")
+    if (f.get("setup_age_candles") or 0) > 6: issues.append(f"stale setup ({f['setup_age_candles']} candles old)")
+    if (f.get("level_w") or 0) < 4: issues.append("minor level (weight < 4)")
+    if sig["mfe_R"] >= 1.0: issues.append(f"was +{sig['mfe_R']}R in profit before reversing — management, not entry")
+    if sig["outcome"] == "TIME STOP": issues.append("went nowhere — no displacement follow-through")
+    mode = ("management: stop never moved to BE after +1R" if sig["mfe_R"] >= 1.0 else
+            "entry quality: " + ", ".join(issues[:3]) if issues else "clean A-grade loss — part of the expectancy")
+    return mode
+
+def lessons(J):
+    """aggregate: which features separate winners from losers (needs n ≥ 8 per side to say anything)"""
+    closed = [s for s in J.data["signals"] if s["status"] == "closed" and s["result_R"] is not None]
+    out = []
+    def split(label, pred):
+        a = [s for s in closed if pred(s)]; b = [s for s in closed if not pred(s)]
+        if len(a) >= 8 and len(b) >= 8:
+            wa = 100 * sum(s["result_R"] > 0 for s in a) / len(a); wb = 100 * sum(s["result_R"] > 0 for s in b) / len(b)
+            if abs(wa - wb) >= 15:
+                out.append(f"{label}: {wa:.0f}% win (n={len(a)}) vs {wb:.0f}% without (n={len(b)}) → "
+                           + ("keep requiring it" if wa > wb else "it is hurting — review the rule"))
+    split("trigger confirmed", lambda s: bool(s["features"].get("trigger_ok")))
+    split("A/A+ grade", lambda s: s["grade_label"] in ("A", "A+"))
+    split("Model A (sweep)", lambda s: s["model"] == "A")
+    split("regime aligned (not RANGE)", lambda s: s["features"].get("regime") != "RANGE")
+    split("weekday Mon–Fri", lambda s: s["features"].get("weekday") not in ("Sat", "Sun"))
+    for tf in ("W", "D", "12H", "6H", "4H"):
+        split(f"{tf} setups", lambda s, tf=tf: s["tf"] == tf)
+    if len(closed) < 16:
+        out.append(f"only {len(closed)} closed signals — lessons below 16 are noise; keep taking the rules as written")
+    return out
+
+def journal_report(J, dp_by_name):
+    L = []
+    st = stats(J); o = st["overall"]
+    L.append("── OPEN TRADES (signals the engine issued; the engine fills and exits them on the candles)")
+    L += monitor_lines(J, dp_by_name) or ["   none open"]
+    L.append("── SIGNAL TRACK RECORD")
+    if o:
+        L.append(f"   closed {o['n']} | win {o['win_pct']}% | avg {o['avg_R']:+.2f}R | total {o['total_R']:+.1f}R | missed {st['missed']} | cancelled {st['cancelled']} | open {st['open']}")
+        for k, lab in (("by_grade", "grade"), ("by_tf", "tf"), ("by_model", "model"), ("by_trigger", "trigger ok")):
+            L.append(f"   by {lab}: " + "; ".join(f"{kk}: {v['win_pct']}% / {v['avg_R']:+.2f}R (n={v['n']})" for kk, v in st[k].items() if v))
+    else:
+        L.append(f"   no closed signals yet (open {st['open']}, missed {st['missed']}, cancelled {st['cancelled']})")
+    losers = [s for s in J.data["signals"] if s["status"] == "closed" and (s["result_R"] or 0) < 0]
+    if losers:
+        L.append("── LAST LOSERS — what went wrong")
+        for s in losers[-3:]:
+            s["postmortem"] = postmortem(s)
+            L.append(f"   {s['name']} {s['side']} {s['tf']} {s['grade_label']} {s['closed_utc'][:10]}: {s['outcome']} {s['result_R']:+.1f}R (MFE +{s['mfe_R']}R) → {s['postmortem']}")
+    les = lessons(J)
+    if les:
+        L.append("── LESSONS"); L += [f"   • {x}" for x in les]
+    return L
+
+def manual_log(J, args, now):
+    """LOG name side entry= stop= size= account= [signal=ID]   /   CLOSE trade_id exit= [pct=100]"""
+    kv = dict(x.split("=", 1) for x in args.names[3:] if "=" in x) if args.names[0].upper() == "LOG" else dict(x.split("=", 1) for x in args.names[2:] if "=" in x)
+    if args.names[0].upper() == "LOG":
+        name, side = args.names[1].upper(), args.names[2].upper()
+        t = dict(id=f"T{len(J.data['trades']) + 1:03d}", name=name, side=side, entry=float(kv["entry"]), stop=float(kv["stop"]),
+                 size=float(kv.get("size", 0)), account=kv.get("account"), signal=kv.get("signal"), opened_utc=now.isoformat(),
+                 status="open", exits=[], note=kv.get("note", ""))
+        t["R"] = abs(t["entry"] - t["stop"])
+        J.data["trades"].append(t); return f"logged {t['id']}: {name} {side} entry {t['entry']} stop {t['stop']} size {t['size']} ({t['account']})"
+    tid = args.names[1].upper()
+    t = next((x for x in J.data["trades"] if x["id"] == tid), None)
+    if not t: return f"no trade {tid}"
+    px, pct = float(kv["exit"]), float(kv.get("pct", 100))
+    t["exits"].append(dict(price=px, pct=pct, utc=now.isoformat()))
+    done = sum(e["pct"] for e in t["exits"]) >= 99.9
+    if done:
+        rr = sum(((e["price"] - t["entry"]) if t["side"] == "LONG" else (t["entry"] - e["price"])) / t["R"] * e["pct"] / 100 for e in t["exits"])
+        t.update(status="closed", result_R=round(rr, 2), closed_utc=now.isoformat())
+        return f"closed {tid}: {t['result_R']:+.2f}R"
+    return f"partial exit on {tid}: {pct}% at {px}"
 
 # ───────────────────────────────────────────────────────────────────────────────
 # MAIN
@@ -1273,18 +1666,30 @@ def main():
     ap.add_argument("--max-losses", type=int, default=2)
     ap.add_argument("--losses-today", type=int, default=0)
     ap.add_argument("--pnl-today", type=float, default=0.0)
+    ap.add_argument("--acct", action="append", help="NAME:TF:EQUITY:DAILY_FLOOR:DD_FLOOR[:TARGET] (repeat per account)")
+    ap.add_argument("--ladder", help="risk %% by grade, e.g. A+=2.5,A=1.5,B=1,C=0")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--journal-dir", help="path of the attached clone of the PRIVATE journal repo (add_repo with push access, then git clone)")
+    ap.add_argument("--no-journal", action="store_true")
     args = ap.parse_args()
     names = [n.upper() for n in args.names]
+    now = dt.datetime.now(UTC)
+    J = None if args.no_journal else Journal(args.journal_dir)
+    if names[0] in ("LOG", "CLOSE"):
+        print(manual_log(J, args, now)); J.save(f"desk {names[0].lower()}"); return
+    if names[0] == "STATS":
+        dp_by = {n: u["dp"] for n, u in UNIVERSE.items()}
+        print("\n".join(journal_report(J, dp_by))); J.save("desk stats"); return
     if names[0] == "SCAN":
         sel = names[1].lower() if len(names) > 1 else "all"
         todo = [n for n, u in UNIVERSE.items() if sel == "all" or BUCKET_WORDS[u["bucket"]] == sel]
         if sel != "all" and not todo:
             todo = [n for n in names[1:] if n in UNIVERSE]
-        lines = []; results = {}
+        lines = []; results = {}; frames_by = {}
         for n in todo:
             try:
-                A = analyse(n, build_frames(n, light=True), args); results[n] = A; lines.append((A, scan_line(A)))
+                fr = build_frames(n, light=True); frames_by[n] = fr
+                A = analyse(n, fr, args); results[n] = A; lines.append((A, scan_line(A)))
             except Exception as e:
                 lines.append((None, f"{n:<5} ERROR {str(e)[:90]}"))
         rank = lambda x: (9, 9) if x[0] is None else (
@@ -1299,6 +1704,17 @@ def main():
                 picks[A["bucket"]] = A
         if picks:
             print("── one live idea per bucket (max): " + "; ".join(f"{b}: {A['name']} {A['live'][0]['side']} {A['live'][0]['grade']}" for b, A in picks.items()))
+        if J is not None:
+            try:
+                update_signals(J, frames_by, now)
+                new_sigs = [sg for A in results.values() for sg in record_signals(J, A, now)]
+                print("\n".join(journal_report(J, {n: UNIVERSE[n]["dp"] for n in UNIVERSE})))
+                if new_sigs: print("   new signals tracked: " + ", ".join(f"{sg['name']} {sg['side']} {sg['tf']}" for sg in new_sigs))
+                J.save(f"desk scan {sel} {now.strftime('%Y-%m-%d %H:%M')}Z")
+                print(f"   journal: {J.where}" + (f" ({J.dir})" if J.where == "github" else " (local file — not shared between runs"
+                      + (f"; {J.error}" if J.error else "") + ")") + (f" — WARNING {J.error}" if (J.where == "github" and J.error) else ""))
+            except Exception as e:
+                print(f"   journal error: {str(e)[:120]}")
         print("Analysis, not advice — your call, your risk.")
         with open(os.path.join(OUT_DIR, "scan.json"), "w") as f:
             json.dump(to_jsonable(results), f)
@@ -1307,13 +1723,25 @@ def main():
         n = ALIASES.get(n, n)
         if n not in UNIVERSE:
             print(f"unknown name {n}; known: {', '.join(UNIVERSE)}"); continue
-        A = analyse(n, build_frames(n), args)
+        fr = build_frames(n)
+        A = analyse(n, fr, args)
         with open(os.path.join(OUT_DIR, f"{n}.json"), "w") as f:
             json.dump(to_jsonable(A), f, indent=1)
         if args.json:
             print(json.dumps(to_jsonable(A), indent=1))
         else:
             print(report(A, args))
+        if J is not None:
+            try:
+                update_signals(J, {n: fr}, now)
+                new_sigs = record_signals(J, A, now)
+                mine = [sg for sg in J.data["signals"] if sg["name"] == n and sg["status"] == "open"]
+                if mine or new_sigs:
+                    print("── JOURNAL for " + n); print("\n".join(monitor_lines(J, {n: UNIVERSE[n]["dp"]})))
+                    if new_sigs: print("   new signal tracked: " + new_sigs[0]["id"])
+                J.save(f"desk {n} {now.strftime('%Y-%m-%d %H:%M')}Z")
+            except Exception as e:
+                print(f"   journal error: {str(e)[:120]}")
         print()
 
 if __name__ == "__main__":
